@@ -304,3 +304,170 @@ def Plot_potentials(V0, R0, a, Z, Rc, r_fm, points=161, save_dir=None,
         plt.close(fig)
     return outputs
 
+
+
+# ---------------------------------------------------------------------------
+# Energy spectrum (level-scheme layout)
+# ---------------------------------------------------------------------------
+_L_LETTERS = "spdfghiklmnoq"
+# Okabe-Ito colour-blind-safe palette, indexed by orbital l
+_L_COLORS = ["#0072B2", "#D55E00", "#009E73", "#CC79A7",
+             "#E69F00", "#56B4E9", "#000000", "#999999"]
+
+
+def Plot_energy_spectrum(energies, n, l, j, m, m_exact=None, *, max_width=8,
+                         title="Energy spectrum of computed eigenstates",
+                         show_state_range=False, mark_gaps=True,
+                         gap_threshold=None, figsize=None, savepath=None,
+                         show=False):
+    """Level-scheme plot of the single-particle spectrum.
+
+    * no state numbers on the x-axis (x carries no physical meaning)
+    * states are grouped into n l j multiplets (n l without spin-orbit);
+      each sub-level is a bar at its own energy labelled only by m_j (m_l),
+      the full n l_j label is written once per multiplet
+    * the diagram is `max_width` state slots wide; a multiplet is put in the
+      leftmost position where it (and its labels) collides with nothing
+      already placed, so higher multiplets stack above lower ones.
+      Widened automatically if one multiplet has more states.
+    * exact m values printed normally, <J_z> of mixed cubic sub-levels grey,
+      italic with a leading "≈"; colour encodes l
+    * optional dashed lines at large gaps with the number of states below
+
+    Parameters
+    ----------
+    energies : (N,) energies [MeV]
+    n, l     : (N,) principal (n_r + 1) and orbital quantum numbers
+    j        : (N,) total j as float, or None (no spin-orbit -> label by m_l)
+    m        : (N,) m_j (m_l), or <J_z> for mixed sub-levels
+    m_exact  : (N,) bool, True if m is a sharp quantum number. If None:
+               exact when m is within 0.05 of an allowed value.
+    show_state_range : add "#13–18" under each multiplet label
+    gap_threshold    : gap [MeV] marked as shell gap
+                       (default 1.5 x median spacing between multiplets)
+    """
+    E = np.asarray(energies, float)
+    n = np.asarray(n, int)
+    l = np.asarray(l, int)
+    spin = j is not None
+    j2 = np.rint(2 * np.asarray(j, float)).astype(int) if spin else np.zeros(len(E), int)
+    m = np.asarray(m, float)
+    scale = 2 if spin else 1                 # m in units of 1/2 or 1
+    if m_exact is None:
+        m_exact = np.abs(scale * m - np.rint(scale * m)) < 0.05
+    m_exact = np.asarray(m_exact, bool)
+
+    def m_text(i):
+        if not m_exact[i]:
+            return f"≈{m[i]:+.1f}".replace("-", "−"), "italic", "0.45"
+        v = int(np.rint(scale * m[i]))
+        sign = "+" if v > 0 else ("−" if v < 0 else "")
+        return (f"{sign}{abs(v)}/2" if spin else f"{sign}{abs(v)}"), "normal", "0.15"
+
+    def group_label(nn, ll, jj2):
+        return (rf"${nn}{_L_LETTERS[ll]}_{{{jj2}/2}}$" if spin
+                else rf"${nn}{_L_LETTERS[ll]}$")
+
+    # ---- group into multiplets, ordered by mean energy ---------------------
+    groups = {}
+    for i in np.argsort(E, kind="stable"):
+        groups.setdefault((n[i], l[i], j2[i]), []).append(i)
+    groups = sorted(((k, np.array(v)) for k, v in groups.items()),
+                    key=lambda g: E[g[1]].mean())
+    # inside a multiplet: by (near-)degenerate sub-cluster, then by m
+    groups = [(k, idx[np.lexsort((m[idx], np.round(E[idx], 2)))])
+              for k, idx in groups]
+
+    W = max(max_width, max(len(idx) for _, idx in groups))
+
+    # ---- geometry: label sizes in MeV --------------------------------------
+    if figsize is None:
+        figsize = (1.05 * W + 3.0, 9.0)
+    fig = plt.figure(figsize=figsize)
+    rect = [0.09, 0.06, 0.80, 0.88]          # right margin for gap labels
+    ax = fig.add_axes(rect)
+    span = max(E.max() - E.min(), 1.0)
+    ylo, yhi = E.min() - 0.06 * span, E.max() + 0.10 * span
+    mev_per_pt = (yhi - ylo) / (figsize[1] * 72 * rect[3])
+
+    fs_nlj, fs_m, fs_idx = 10.5, 7.5, 7.0
+    h_lab = (fs_nlj * 1.45 + (fs_idx * 1.25 if show_state_range else 0)) * mev_per_pt
+    h_m = fs_m * 1.35 * mev_per_pt
+    pad = 3.5 * mev_per_pt
+
+    # ---- skyline placement --------------------------------------------------
+    skyline = np.full(W, -np.inf)            # highest occupied energy per slot
+    placements = []
+    for key, idx in groups:
+        k = len(idx)
+        bottom = E[idx].min() - h_m - pad
+        top = E[idx].max() + h_lab + pad
+        fits = [x0 for x0 in range(W - k + 1) if np.all(skyline[x0:x0 + k] <= bottom)]
+        x0 = fits[0] if fits else int(np.argmin(
+            [skyline[s:s + k].max() for s in range(W - k + 1)]))
+        skyline[x0:x0 + k] = top
+        if x0 + k < W:                       # keep a little space to the right
+            skyline[x0 + k] = max(skyline[x0 + k], top - 0.5 * h_lab)
+        placements.append((key, idx, x0))
+
+    # ---- draw ----------------------------------------------------------------
+    bar_w = 0.78
+    for (nn, ll, jj2), idx, x0 in placements:
+        col = _L_COLORS[ll % len(_L_COLORS)]
+        xs = x0 + np.arange(len(idx)) + 0.5
+        for x, i in zip(xs, idx):
+            ax.hlines(E[i], x - bar_w / 2, x + bar_w / 2, color=col, lw=2.4)
+            txt, style, c = m_text(i)
+            ax.text(x, E[i] - 1.2 * mev_per_pt, txt, ha="center", va="top",
+                    fontsize=fs_m, color=c, style=style)
+        xc = xs.mean()
+        y_lab = E[idx].max() + 2.0 * mev_per_pt
+        ax.text(xc, y_lab, group_label(nn, ll, jj2), ha="center", va="bottom",
+                fontsize=fs_nlj, color=col, fontweight="bold")
+        if show_state_range:
+            ax.text(xc, y_lab + fs_nlj * 1.35 * mev_per_pt,
+                    f"#{idx.min() + 1}–{idx.max() + 1}" if len(idx) > 1 else f"#{idx[0] + 1}",
+                    ha="center", va="bottom", fontsize=fs_idx, color="0.5")
+        if len(idx) > 1:                     # bracket: bars of one multiplet
+            yb = E[idx].min() - h_m - 0.8 * mev_per_pt
+            ax.plot([xs[0] - bar_w / 2, xs[-1] + bar_w / 2], [yb, yb],
+                    color=col, lw=0.6, alpha=0.5)
+
+    # ---- shell gaps ----------------------------------------------------------
+    if mark_gaps and len(groups) > 2:
+        means = np.array([E[idx].mean() for _, idx in groups])
+        tops = np.array([E[idx].max() for _, idx in groups])
+        bots = np.array([E[idx].min() for _, idx in groups])
+        thr = (gap_threshold if gap_threshold is not None
+               else 1.5 * np.median(np.diff(means)))
+        counts = np.cumsum([len(idx) for _, idx in groups])
+        for c, t, b in zip(counts[:-1], tops[:-1], bots[1:]):
+            if b - t > thr:
+                ymid = 0.5 * (t + b)
+                ax.axhline(ymid, color="0.6", lw=0.8, ls=(0, (4, 4)), zorder=0)
+                ax.text(1.01, ymid, f"N = {c}", transform=ax.get_yaxis_transform(),
+                        ha="left", va="center", fontsize=9, color="0.3")
+
+    # ---- cosmetics -----------------------------------------------------------
+    ax.set_xlim(-0.2, W + 0.2)
+    ax.set_ylim(ylo, yhi)
+    ax.set_xticks([])
+    for s in ("top", "right", "bottom"):
+        ax.spines[s].set_visible(False)
+    ax.set_ylabel("Energy [MeV]")
+    ax.minorticks_on()
+    ax.tick_params(axis="x", which="both", bottom=False)
+    ax.grid(axis="y", which="major", alpha=0.25)
+    ax.set_title(title, fontsize=12)
+    m_name = r"$m_j$" if spin else r"$m_\ell$"
+    ax.text(0.0, -0.035,
+            f"Bars: sub-levels, labelled by {m_name}.   "
+            r"Grey $\approx$: $\langle J_z\rangle$ of a cubic-grid sub-level with mixed $m$.   "
+            r"Colour: orbital $\ell$.",
+            transform=ax.transAxes, fontsize=8, color="0.35", va="top")
+
+    if savepath is not None:
+        fig.savefig(savepath, bbox_inches="tight")
+    if show:
+        plt.show()
+    return fig, ax
