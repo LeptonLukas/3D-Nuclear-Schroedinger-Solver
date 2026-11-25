@@ -3,7 +3,8 @@ import numpy as np
 from pathlib import Path
 from scipy import constants as const
 from Schroedinger3D import Schroedinger
-from Plot3D import Plot_orbitals, Plot_orbitals_2D, Plot_potentials, density_max
+from Plot3D import (Plot_orbitals, Plot_orbitals_2D, Plot_potentials,
+                    Plot_energy_spectrum, density_max)
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from Quantumnumber import (Orbital_angular_momentum, Total_angular_momentum,
@@ -82,7 +83,6 @@ def main():
     total = Total_angular_momentum(results["wavefunctions"], r_fm, grid, method=qn_method) if spin_orbit else None
     timings["Quantum numbers: total J"] = clock() - t
 
-    letters = "spdfghijklm"
     energies = results["energies"]
     states = np.arange(1, len(energies) + 1)
     mj = np.array([z["mj_round"] for z in zproj])
@@ -111,49 +111,17 @@ def main():
     # Energy spectrum plot
     t = clock()
     if show_plot or save_results:
-        fig, ax = plt.subplots(figsize=(14, 6.5))
-
-        for i, E in enumerate(energies):
-
-            n_r = radial[i]["n_r"]
-            l = orbital[i]["l"]
-
-            if spin_orbit:
-                j = total[i]["j"]
-                orbital_label = rf"${n_r + 1}{letters[l]}_{{{int(2*j)}/2}}$"
-                m_label = rf"${int(round(2*mj[i])):+d}/2$"
-            else:
-                orbital_label = rf"${n_r + 1}{letters[l]}$"
-                m_label = rf"${int(mj[i]):+d}$"
-            if zproj[i]["Jz_std"] > mixed_tol:
-                # Cubic-grid sub-level: m mixed with m +- 4, no sharp value
-                m_label = rf"$\approx{zproj[i]['mj']:+.1f}$"
-            state = i + 1
-
-            ax.hlines(E, state - 0.35, state + 0.35, linewidth=2)
-            ax.text(state, E + 0.25, f"{state}\n{orbital_label}\n{m_label}",
-                    ha="center", va="bottom", fontsize=8)
-
-        ax.set_xlabel("State number")
-        ax.set_ylabel("Energy [MeV]")
-        ax.set_title(f"Energy spectrum of computed eigenstates ({particle})")
-        ax.set_xticks(states)
-        ax.grid(True, alpha=0.3)
-        ax.margins(y=0.12)
-        m_name = r"$m_j$" if spin_orbit else r"$m_l$"
-        ax.text(0.01, 0.98, f"Labels: state, $n\\ell_j$, {m_name}\n"
-                r"($\approx$: $\langle J_z\rangle$ of a cubic-grid sub-level with mixed $m$)",
-                transform=ax.transAxes, ha="left", va="top", fontsize=8,
-                bbox=dict(facecolor="white", alpha=0.85, edgecolor="0.8"))
-
-        plt.tight_layout()
-
-        if save_results:
-            fig.savefig(results_dir / "energy_spectrum.pdf", bbox_inches="tight")
-
-        if show_plot:
-            plt.show()
-
+        fig, ax = Plot_energy_spectrum(
+            energies,
+            n=[r["n_r"] + 1 for r in radial],
+            l=[o["l"] for o in orbital],
+            j=[tj["j"] for tj in total] if spin_orbit else None,
+            m=[z["mj_round"] if z["Jz_std"] <= mixed_tol else z["mj"] for z in zproj],
+            m_exact=[z["Jz_std"] <= mixed_tol for z in zproj],
+            max_width=8,
+            title=f"Energy spectrum of computed eigenstates ({particle})",
+            savepath=results_dir / "energy_spectrum.pdf" if save_results else None,
+            show=show_plot)
         plt.close(fig)
 
     timings["Plot energy spectrum"] = clock() - t
