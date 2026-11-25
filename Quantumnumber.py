@@ -18,7 +18,8 @@ import time
 # derivative, which is exact for band-limited functions and gives
 # l(l+1) = 0, 2, 6, 12 to better than 1% on the same grid. The wavefunctions
 # vanish at the box edge, so the periodic FFT derivative is appropriate.
-# The Hamiltonian itself is unchanged.
+# With method="fft" (Hamilton3D.SpectralHamiltonian) the Hamiltonian uses the
+# same spectral derivative; with method="fd" it keeps the finite differences.
 
 def _L_operator(r_fm, grid, method="spectral"):
     """Return a function L(f, comps) that applies the dimensionless orbital

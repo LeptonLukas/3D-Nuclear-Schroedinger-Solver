@@ -14,9 +14,13 @@ import argparse
 
 parser = argparse.ArgumentParser(description="3D Schrödinger solver")
 parser.add_argument("--grid", type=int, default=25,
-                    help="Number of grid points per spatial dimension")
+                    help="Number of grid points per spatial dimension "
+                         "(with --method fft, sizes with small prime factors such as 24, 25, 32, 35, 45 are fastest)")
 parser.add_argument("--particle", choices=("neutron", "proton"), default="neutron",
                     help="Nucleon type; protons also feel the Coulomb repulsion")
+parser.add_argument("--method", choices=("fft", "fd"), default="fft",
+                    help="Derivatives: 'fft' = pseudo-spectral, matrix-free + LOBPCG (default); "
+                         "'fd' = sparse 2nd-order finite differences + eigsh (previous method)")
 
 args = parser.parse_args()
 
@@ -36,6 +40,7 @@ Rc = R0        # charge radius [fm]
 # Physical space
 r_fm = 15      # Half-width of spatial box [fm]
 grid = args.grid   # Grid points along each axis
+method = args.method   # "fft" converges much faster with grid than "fd" (see benchmark_fft.py)
 
 # Numerical parameters
 k = 30       # Number of eigenstates
@@ -59,7 +64,8 @@ def main():
     clock = time.perf_counter
     run_start = clock()
     results = Schroedinger(r_fm, grid, V0, R0, a, m, k=k, spin_orbit=spin_orbit,
-                           lambda_so=lambda_so, particle=particle, Z=Z_core, Rc=Rc)
+                           lambda_so=lambda_so, particle=particle, Z=Z_core, Rc=Rc,
+                           method=method)
     timings = results["timings"]
 
     # Rotate each degenerate level into J_z eigenstates (still eigenstates of H),
@@ -169,7 +175,7 @@ def main():
     ax.invert_yaxis()
     ax.set_xlabel("Elapsed time [s]")
     total_time = timings["Full program (wall time)"]
-    ax.set_title(f"Execution time by section\n" f"Total runtime: {total_time:.2f} s | " f"Grid: {grid} | k: {k} | Spin-orbit: {spin_orbit} | Particle: {particle}")
+    ax.set_title(f"Execution time by section\n" f"Total runtime: {total_time:.2f} s | " f"Grid: {grid} | k: {k} | Spin-orbit: {spin_orbit} | Particle: {particle} | Method: {method}")
     ax.grid(axis="x", alpha=0.3)
     ax.set_axisbelow(True)
     ax.bar_label(bars, fmt="%.3g s", padding=3)

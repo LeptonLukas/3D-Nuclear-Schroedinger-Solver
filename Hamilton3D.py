@@ -1,6 +1,8 @@
 import numpy as np
+import scipy.fft as sfft
 from scipy import constants as const
 from scipy.sparse import diags, eye, kron, bmat
+from scipy.sparse.linalg import LinearOperator
 from scipy.special import expit
 import time
 
@@ -219,3 +221,191 @@ def Hamiltonian(r, grid, V0, R0, a, m, spin_orbit=False, lambda_so=0.0,
     H = H + Hso
     timings["Hamiltonian: final assembly"] = clock() - t
     return H, timings
+
+
+# ---------------------------------------------------------------------------
+# Pseudo-spectral (FFT) Hamiltonian, matrix-free
+# ---------------------------------------------------------------------------
+#
+# The sparse matrices above use second-order central differences, whose error
+# grows like dx^2. On the 25^3 grid over +-15 fm (dx = 1.25 fm), that gives
+# energy errors of 0.1-2 MeV. Here every derivative is taken in Fourier space:
+#
+#     T psi     = IFFT[ hbar^2 k^2 / 2m * FFT[psi] ]
+#     d psi/dx  = IFFT[ i k_x * FFT[psi] ]
+#
+# This is exact for band-limited functions, so bound-state energies converge
+# exponentially with the number of grid points: the same 25^3 grid gives
+# ~1e-3 MeV and 35^3 ~1e-5 MeV. Bound states vanish at the box edge, so the
+# periodic boundary condition implied by the FFT does no harm (the same
+# argument as for the spectral L in Quantumnumber.py).
+#
+# The operator is applied matrix-free: nothing of size N^3 x N^3 is stored,
+# only V, the spin-orbit factor and the k^2 table. Units are MeV and fm.
+#
+# Spin-orbit: the FD code uses H_so = 1/2 {G, L.S} with G(r) = -lambda (1/r) dV/dr.
+# G depends only on r, so it commutes with L, and G L.S = s W (L.S) W with
+# W = sqrt(|G|), s = sign(G). That form is exactly Hermitian on the grid and
+# needs one L.S evaluation per matvec instead of two. G has a single sign for a
+# Woods-Saxon well. If a future potential gives G both signs, the code falls
+# back to the symmetrised 1/2 {G, L.S}.
+
+class SpectralHamiltonian(LinearOperator):
+    """Matrix-free FFT Hamiltonian in MeV (lengths in fm).
+
+    Same grid, potential and spin-orbit term as Hamiltonian(), but all
+    derivatives are spectral. Wavefunction layout matches the FD code:
+    flat index = spin*N^3 + (ix*N + iy)*N + iz.
+
+    apply(psi) works on a block of shape (m, n_spin, N, N, N).
+    precondition(psi, shift) applies (T + shift)^-1 (diagonal in k-space).
+    The object is also a scipy LinearOperator, so H @ v works as well.
+
+    FFTs are fastest when the grid size has only small prime factors
+    (2, 3, 5, 7), e.g. 24, 25, 27, 32, 35, 45. A prime size such as 31 works
+    but is noticeably slower (31^3 took as long as 35^3 in the benchmark).
+    """
+
+    def __init__(self, r_fm, grid, V0, R0, a, m, spin_orbit=False, lambda_so=0.0,
+                 particle="neutron", Z=0, Rc=None, workers=-1):
+        clock = time.perf_counter
+        self.timings = {}
+        self.N = N = grid
+        self.n_spin = 2 if spin_orbit else 1
+        self.spin_orbit = spin_orbit
+        self.workers = workers
+
+        t = clock()
+        x = np.linspace(-r_fm, r_fm, N)          # same points as Space(), in fm
+        self.x = x
+        self.h = h = x[1] - x[0]
+        # Broadcastable coordinate axes (no full meshgrids needed)
+        self.X = x[:, None, None]
+        self.Y = x[None, :, None]
+        self.Z = x[None, None, :]
+        r = np.sqrt(self.X**2 + self.Y**2 + self.Z**2)
+        self.timings["Hamiltonian: spatial grid"] = clock() - t
+
+        # Central potential (Woods-Saxon, + Coulomb for protons) in MeV
+        t = clock()
+        self.V = Potential_term(r*fm, V0, R0, a, particle, Z, Rc) / MeV
+        self.timings["Hamiltonian: potential"] = clock() - t
+
+        # Kinetic energy hbar^2 k^2 / 2m [MeV], diagonal in k-space
+        t = clock()
+        c = hbar**2/(2*m) / (MeV*fm**2)          # MeV fm^2
+        k = 2*np.pi*sfft.fftfreq(N, d=h)        # 1/fm
+        k2 = k**2
+        self.T_k = c*(k2[:, None, None] + k2[None, :, None] + k2[None, None, :])
+        self.T_k_half = np.ascontiguousarray(self.T_k[:, :, :N//2 + 1])   # for real FFTs
+        # i*k for first derivatives; the unpaired Nyquist mode of an even grid
+        # has no well-defined first derivative and is dropped.
+        ik = 1j*k
+        if N % 2 == 0:
+            ik[N//2] = 0.0
+        self.ik = (ik[:, None, None], ik[None, :, None], ik[None, None, :])
+        self.timings["Hamiltonian: kinetic operator"] = clock() - t
+
+        # Spin-orbit factor G = -lambda (1/r) dV/dr from the Woods-Saxon part [MeV]
+        self.G = self.W = None
+        if spin_orbit:
+            t = clock()
+            f = expit(-(r - R0)/a)
+            dVdr = (V0/a)*f*(1 - f)              # MeV/fm
+            g = np.zeros_like(r)
+            np.divide(dVdr, r, out=g, where=r > 0)
+            G = -lambda_so*g                     # MeV (lambda in fm^2)
+            if np.all(G <= 0) or np.all(G >= 0):
+                self.so_sign = -1.0 if G.min() < 0 else 1.0
+                self.W = np.sqrt(np.abs(G))
+            else:
+                self.G = G
+            self.timings["Hamiltonian: spin-orbit term"] = clock() - t
+
+        n = self.n_spin*N**3
+        super().__init__(dtype=np.complex128 if spin_orbit else np.float64, shape=(n, n))
+
+    # -- building blocks ----------------------------------------------------
+
+    def _kinetic(self, psi):
+        axes = (-3, -2, -1)
+        w = self.workers
+        if np.isrealobj(psi):
+            return sfft.irfftn(self.T_k_half*sfft.rfftn(psi, axes=axes, workers=w),
+                               s=(self.N,)*3, axes=axes, workers=w)
+        return sfft.ifftn(self.T_k*sfft.fftn(psi, axes=axes, workers=w), axes=axes, workers=w)
+
+    def _derivative(self, f, axis):
+        """Spectral d/dx_axis (axis 0, 1, 2 = x, y, z) of f (..., N, N, N)."""
+        ax = axis - 3
+        w = self.workers
+        return sfft.ifft(self.ik[axis]*sfft.fft(f, axis=ax, workers=w), axis=ax, workers=w)
+
+    def _LS(self, f):
+        """(L.S) f for spinors f of shape (m, 2, N, N, N); L, S in units of hbar.
+
+        With L+- = Lx +- i Ly and (u, d) the spin-up/down components:
+            up   = 1/2 (Lz u + L- d),   down = 1/2 (L+ u - Lz d)
+        written out in terms of the gradients of u and d.
+        """
+        fx, fy, fz = (self._derivative(f, i) for i in range(3))
+        X, Y, Z = self.X, self.Y, self.Z
+        ux, uy, uz = fx[:, 0], fy[:, 0], fz[:, 0]
+        dx, dy, dz = fx[:, 1], fy[:, 1], fz[:, 1]
+        out = np.empty_like(fx)
+        out[:, 0] = 0.5*((X*dz - Z*dx) + 1j*(Y*ux - X*uy + Z*dy - Y*dz))
+        out[:, 1] = 0.5*((Z*ux - X*uz) + 1j*(Z*uy - Y*uz + X*dy - Y*dx))
+        return out
+
+    def _chunk(self, m):
+        """Vectors per pass: ~8 MB per temporary array. Smaller batches use less
+        memory and were also faster here (better cache use) than whole blocks."""
+        per_vector = self.shape[0]*16
+        return max(1, min(m, (8 << 20)//per_vector))
+
+    # -- public interface ---------------------------------------------------
+
+    def apply(self, psi):
+        """H psi [MeV] for a block psi of shape (m, n_spin, N, N, N)."""
+        out = np.empty(psi.shape, dtype=np.result_type(psi, self.dtype))
+        step = self._chunk(len(psi))
+        for s in range(0, len(psi), step):
+            p = psi[s:s + step]
+            o = self._kinetic(p)
+            o += self.V*p
+            if self.W is not None:
+                o += self.so_sign*self.W*self._LS(self.W*p)
+            elif self.G is not None:
+                o += 0.5*(self.G*self._LS(p) + self._LS(self.G*p))
+            out[s:s + step] = o
+        return out
+
+    def precondition(self, psi, shift):
+        """(T + shift)^-1 psi, the kinetic-energy preconditioner (shift in MeV)."""
+        axes = (-3, -2, -1)
+        w = self.workers
+        out = np.empty_like(psi)
+        step = self._chunk(len(psi))
+        for s in range(0, len(psi), step):
+            p = psi[s:s + step]
+            if np.isrealobj(p):
+                out[s:s + step] = sfft.irfftn(sfft.rfftn(p, axes=axes, workers=w)/(self.T_k_half + shift),
+                                              s=(self.N,)*3, axes=axes, workers=w)
+            else:
+                out[s:s + step] = sfft.ifftn(sfft.fftn(p, axes=axes, workers=w)/(self.T_k + shift),
+                                             axes=axes, workers=w)
+        return out
+
+    def block_shape(self, m):
+        return (m, self.n_spin) + (self.N,)*3
+
+    def _matvec(self, v):
+        return self.apply(v.reshape(self.block_shape(1))).reshape(v.shape)
+
+    def _matmat(self, V):
+        m = V.shape[1]
+        psi = np.ascontiguousarray(V.T).reshape(self.block_shape(m))
+        return self.apply(psi).reshape(m, -1).T
+
+    def _adjoint(self):
+        return self
