@@ -6,7 +6,8 @@ from Schroedinger3D import Schroedinger
 from Plot3D import Plot_orbitals, Plot_orbitals_2D, Plot_potentials, density_max
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
-from Quantumnumber import Orbital_angular_momentum, Total_angular_momentum, Radial_quantum_number
+from Quantumnumber import (Orbital_angular_momentum, Total_angular_momentum,
+                           Total_angular_momentum_z, Radial_quantum_number)
 import time
 import argparse
 
@@ -42,6 +43,11 @@ k = 30       # Number of eigenstates
 spin_orbit = True
 lambda_so = 0.5    # fm^2, initial test value
 
+# Quantum-number analysis
+qn_method = "spectral"   # "spectral" (FFT derivative, accurate) or "fd" (Hamiltonian stencil)
+degeneracy_tol = 1e-4    # MeV; states closer than this are treated as one level for m_j
+mixed_tol = 0.1          # Jz spread above which m_j is reported as <J_z> (not a sharp value)
+
 # Output and visualization
 show_plot = False
 save_results = True
@@ -55,21 +61,31 @@ def main():
                            lambda_so=lambda_so, particle=particle, Z=Z_core, Rc=Rc)
     timings = results["timings"]
 
+    # Rotate each degenerate level into J_z eigenstates (still eigenstates of H),
+    # so every state carries a definite m_j. Done first so all later analysis and
+    # the orbital plots use the m_j-resolved states.
+    t = clock()
+    zproj, results["wavefunctions"] = Total_angular_momentum_z(
+        results["wavefunctions"], results["energies"], r_fm, grid,
+        tol=degeneracy_tol, method=qn_method)
+    timings["Quantum numbers: J_z (m_j)"] = clock() - t
+
     t = clock()
     radial = [Radial_quantum_number(psi, (results["x"], results["y"], results["z"])) for psi in results["wavefunctions"]]
     timings["Quantum numbers: radial"] = clock() - t
 
     t = clock()
-    orbital = Orbital_angular_momentum(results["wavefunctions"], r_fm, grid)
+    orbital = Orbital_angular_momentum(results["wavefunctions"], r_fm, grid, method=qn_method)
     timings["Quantum numbers: orbital L"] = clock() - t
 
     t = clock()
-    total = Total_angular_momentum(results["wavefunctions"], r_fm, grid)
+    total = Total_angular_momentum(results["wavefunctions"], r_fm, grid, method=qn_method) if spin_orbit else None
     timings["Quantum numbers: total J"] = clock() - t
 
     letters = "spdfghijklm"
     energies = results["energies"]
     states = np.arange(1, len(energies) + 1)
+    mj = np.array([z["mj_round"] for z in zproj])
 
     # Timing output is saved independently of the numerical-results flag.
     results_dir = Path(__file__).resolve().parent / "Results"
@@ -78,10 +94,11 @@ def main():
     # Save numerical results
     t = clock()
     if save_results:
-        np.savez_compressed(results_dir / "results.npz", **results)
+        np.savez_compressed(results_dir / "results.npz", **results, mj=mj)
 
-        energy_table = np.column_stack((states, energies))
-        np.savetxt(results_dir / "energies.csv", energy_table, delimiter=",", header="state,energy_MeV", comments="", fmt=["%d", "%.10e"])
+        energy_table = np.column_stack((states, energies, mj))
+        np.savetxt(results_dir / "energies.csv", energy_table, delimiter=",",
+                   header="state,energy_MeV,m", comments="", fmt=["%d", "%.10e", "%.1f"])
     timings["Save numerical results"] = clock() - t
 
     # Potential structure plots (neutron: WS, proton: WS + Coulomb)
@@ -94,25 +111,40 @@ def main():
     # Energy spectrum plot
     t = clock()
     if show_plot or save_results:
-        fig, ax = plt.subplots(figsize=(12, 6))
+        fig, ax = plt.subplots(figsize=(14, 6.5))
 
         for i, E in enumerate(energies):
 
             n_r = radial[i]["n_r"]
             l = orbital[i]["l"]
-            j = total[i]["j"]
 
-            orbital_label = rf"${n_r + 1}{letters[l]}_{{{int(2*j)}/2}}$"
+            if spin_orbit:
+                j = total[i]["j"]
+                orbital_label = rf"${n_r + 1}{letters[l]}_{{{int(2*j)}/2}}$"
+                m_label = rf"${int(round(2*mj[i])):+d}/2$"
+            else:
+                orbital_label = rf"${n_r + 1}{letters[l]}$"
+                m_label = rf"${int(mj[i]):+d}$"
+            if zproj[i]["Jz_std"] > mixed_tol:
+                # Cubic-grid sub-level: m mixed with m +- 4, no sharp value
+                m_label = rf"$\approx{zproj[i]['mj']:+.1f}$"
             state = i + 1
 
             ax.hlines(E, state - 0.35, state + 0.35, linewidth=2)
-            ax.text(state, E + 0.25, f"{state}\n{orbital_label}", ha="center", va="bottom", fontsize=9)
+            ax.text(state, E + 0.25, f"{state}\n{orbital_label}\n{m_label}",
+                    ha="center", va="bottom", fontsize=8)
 
         ax.set_xlabel("State number")
         ax.set_ylabel("Energy [MeV]")
         ax.set_title(f"Energy spectrum of computed eigenstates ({particle})")
         ax.set_xticks(states)
         ax.grid(True, alpha=0.3)
+        ax.margins(y=0.12)
+        m_name = r"$m_j$" if spin_orbit else r"$m_l$"
+        ax.text(0.01, 0.98, f"Labels: state, $n\\ell_j$, {m_name}\n"
+                r"($\approx$: $\langle J_z\rangle$ of a cubic-grid sub-level with mixed $m$)",
+                transform=ax.transAxes, ha="left", va="top", fontsize=8,
+                bbox=dict(facecolor="white", alpha=0.85, edgecolor="0.8"))
 
         plt.tight_layout()
 

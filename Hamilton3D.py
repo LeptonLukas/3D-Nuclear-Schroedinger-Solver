@@ -125,6 +125,16 @@ def Angular_momentum(X, Y, Z):
     return Lx.tocsr(), Ly.tocsr(), Lz.tocsr()
 
 def Spin_orbit_term(X, Y, Z, V0, R0, a, lambda_so):
+    """Nuclear spin-orbit term
+
+        H_so = -lambda * (1/r) dV/dr * L.S      (lambda > 0, L and S in units of hbar)
+
+    with V(r) = -V0 f(r) the Woods-Saxon potential, so dV/dr >= 0.
+    The minus sign makes the term attractive for j = l + 1/2 (L.S > 0),
+    i.e. j = l + 1/2 lies BELOW j = l - 1/2, as in real nuclei.
+    (The atomic Thomas term has the opposite sign; using it gives an
+    inverted spin-orbit splitting.)
+    """
 
     # SI units
     V0_SI = V0 * MeV
@@ -134,16 +144,17 @@ def Spin_orbit_term(X, Y, Z, V0, R0, a, lambda_so):
 
     r = np.sqrt(X**2 + Y**2 + Z**2)
 
-    # Woods-Saxon derivative
+    # Woods-Saxon derivative: V = -V0 f  ->  dV/dr = +(V0/a) f (1 - f) >= 0
     f = expit(-(r - R0_SI) / a_SI)
 
     dVdr = (V0_SI / a_SI) * f * (1 - f)
 
-    # Radial spin-orbit coefficient
+    # Radial spin-orbit coefficient (1/r) dV/dr
     g = np.zeros_like(r)
     np.divide(dVdr, r, out=g, where=r > 0)
 
-    G = diags((lambda_SI * g).ravel(), format="csr")
+    # Nuclear sign convention: H_so = -lambda (1/r) dV/dr L.S
+    G = diags((-lambda_SI * g).ravel(), format="csr")
 
     # Dimensionless angular momentum matrices
     Lx, Ly, Lz = Angular_momentum(X, Y, Z)
