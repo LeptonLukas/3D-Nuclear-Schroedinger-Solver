@@ -1,20 +1,18 @@
-"""Block eigensolver for the lowest eigenstates of the matrix-free FFT Hamiltonian.
+"""Block eigensolver for the lowest eigenstates of the matrix-free pseudo-spectral
+Hamiltonian (Hamilton3D.SpectralHamiltonian, linear or mapped grids).
 
-Why not eigsh?
---------------
-With spin-orbit coupling H is complex Hermitian. ARPACK has no Hermitian
-routine for complex matrices, so scipy's eigsh falls back to the general
-Arnoldi method and spends >90 % of its time on its own orthogonalisation and
-restarts, not on H @ psi. It is also a single-vector method: with a tight
-tolerance it is slow on the highly degenerate nuclear spectrum (Kramers
-pairs, 2j+1 multiplets), and with a loose one it can miss members of a
-multiplet.
+LOBPCG is the only eigensolver of the code (the earlier ARPACK/eigsh path was
+removed: for the complex Hermitian H of the spin-orbit problem it falls back to
+the general Arnoldi method, and as a single-vector method it is slow on the
+degenerate nuclear spectrum and can miss members of a multiplet).
 
 LOBPCG works on a block of vectors at once, so degenerate multiplets are no
-problem, and it can use a preconditioner. In Fourier space the kinetic energy
-is diagonal, so (T + shift)^-1 costs only one FFT pair per vector. With a
-harmonic-oscillator start block, about 10-20 iterations are enough, and that
-number hardly depends on the grid size.
+problem, and it can use a preconditioner. On a linear grid the kinetic energy
+is diagonal in Fourier space, so (T + shift)^-1 costs only one FFT pair per
+vector; on a mapped grid it is applied exactly with the 1D eigenvectors of the
+kinetic matrices (Grid3D.Axis.K_vecs). With a harmonic-oscillator start block,
+about 15-20 iterations are enough, and that number hardly depends on the grid
+size or type.
 
 Vectors are stored as ROWS of (m, n) C-contiguous arrays, so a block can be
 reshaped to (m, n_spin, N, N, N) for batched FFTs without copying.
@@ -207,7 +205,8 @@ def lobpcg(apply_H, apply_M, X, k, tol=1e-6, maxiter=200):
 # Start block: Cartesian harmonic-oscillator states
 # ---------------------------------------------------------------------------
 
-def oscillator_block(x, y, z, n_vectors, size_fm, n_spin=1, dtype=float, noise=1e-2, seed=0):
+def oscillator_block(x, y, z, n_vectors, size_fm, n_spin=1, dtype=float, noise=1e-2, seed=0,
+                     weights=None):
     """Smooth, localised start vectors for LOBPCG.
 
     Products phi_nx(x) phi_ny(y) phi_nz(z) of 1D oscillator functions, filled
@@ -218,12 +217,16 @@ def oscillator_block(x, y, z, n_vectors, size_fm, n_spin=1, dtype=float, noise=1
     of any potential. A little random noise is added so that no symmetry
     sector is missing from the start block.
 
+    weights : optional (wx, wy, wz) quadrature weights of a non-uniform grid.
+              The vectors are then returned as phi = sqrt(w) psi, the
+              representation used by Hamilton3D.SpectralHamiltonian.
+
     Returns an (n_vectors, n_spin*Nx*Ny*Nz) array.
     """
     n_max = 0
     while n_spin * (n_max + 1) * (n_max + 2) * (n_max + 3) // 6 < n_vectors:
         n_max += 1
-    h = min(x[1] - x[0], y[1] - y[0], z[1] - z[0])
+    h = min(np.diff(x).min(), np.diff(y).min(), np.diff(z).min())
     half = min(abs(x[0]), abs(x[-1]), abs(y[0]), abs(y[-1]), abs(z[0]), abs(z[-1]))
     b = np.clip(size_fm / np.sqrt(2 * n_max + 3), 1.5 * h, half / np.sqrt(2 * n_max + 3))
 
@@ -231,11 +234,19 @@ def oscillator_block(x, y, z, n_vectors, size_fm, n_spin=1, dtype=float, noise=1
         xi = q / b
         return [hermval(xi, [0] * n + [1]) * np.exp(-xi**2 / 2) for n in range(n_max + 1)]
 
-    px, py, pz = phi(x), phi(y), phi(z)
+    if weights is None:
+        sx = sy = sz = 1.0
+    else:
+        sx, sy, sz = (np.sqrt(np.asarray(w, float)) for w in weights)
+    px = [p * sx for p in phi(x)]
+    py = [p * sy for p in phi(y)]
+    pz = [p * sz for p in phi(z)]
     shape = (n_spin, len(x), len(y), len(z))
     rng = np.random.default_rng(seed)
     envelope = np.exp(-(x[:, None, None]**2 + y[None, :, None]**2 + z[None, None, :]**2)
                       / (2 * (b * np.sqrt(2 * n_max + 3))**2))
+    if weights is not None:
+        envelope = envelope * (sx[:, None, None] * sy[None, :, None] * sz[None, None, :])
     complex_block = np.issubdtype(np.dtype(dtype), np.complexfloating)
     block = np.zeros((n_vectors,) + shape, dtype=dtype)
     states = [(nx, ny, shell - nx - ny, s)

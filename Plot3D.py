@@ -1,5 +1,5 @@
 """
-Plot routines for large grids.
+Plot routines for large grids (linear or non-uniform axes).
 
 * take the three 1D axes (x, y, z) instead of full meshgrids
 * only a strided sub-sample of the wavefunction is used for the 3D clouds
@@ -187,112 +187,214 @@ def Plot_orbitals(x, y, z, psi, state=None, energy=None, threshold=0.15,
     return fig
 
 
-def Plot_potentials(V0, R0, a, Z, Rc, r_fm, points=161, save_dir=None,
-                    show=False):
-    """3D potential wells and clear, separately scaled radial profiles.
+def _top_marks(ax, marks):
+    """Dotted vertical lines at the positions in marks = [(x, label, colour), ...],
+    labelled as ticks on a top axis (keeps the labels off the curves)."""
+    top = ax.secondary_xaxis("top")
+    top.set_xticks([m[0] for m in marks])
+    top.set_xticklabels([m[1] for m in marks], fontsize=9)
+    for (xv, _, cc), lab in zip(marks, top.get_xticklabels()):
+        ax.axvline(xv, color=cc, lw=1, ls=":")
+        lab.set_color(cc)
+    top.tick_params(axis="x", length=3)
 
-    The 3D plots show V(x,y,z_space=0). The 1D plots show V(r), including
-    the true positive Coulomb tail; no physical potentials are altered.
+
+def Plot_potentials(V0, R0, a, Z, Rc, r_fm, points=161, save_dir=None,
+                    show=False, beta2=0.0):
+    """Potential wells in the xz-plane and profiles along the z and x axes.
+
+    The deformation (Potential3D.WoodsSaxonPotential, beta2) is axial about z,
+    so every xy-cut of the well is a circle; the shape shows in a plane that
+    contains the z axis. Top row of each figure:
+
+      * 3D surface V(x, y=0, z), with the nuclear surface R(theta) (the
+        half-depth contour of the Woods-Saxon part) drawn on the well and
+        projected onto the floor;
+      * top view of V(x, 0, z): the surface R(theta), the sphere of the same
+        volume (radius R0), the half-axes R_z, R_perp, the axis ratio and the
+        eccentricity of the surface;
+      * V along the symmetry axis z and along x (they coincide for beta2 = 0),
+        with the spherical well for comparison.
+
+    Protons get a second row with the Coulomb barrier and tail, as before. The
+    curves come from the same Potential3D functions as the solver. Files:
+    potential_neutron_3D.pdf, potential_proton_3D.pdf.
     """
     from pathlib import Path
-    from scipy.special import expit
-    from Hamilton3D import Coulomb_potential
     from matplotlib.colors import Normalize
+    from Potential3D import WoodsSaxonPotential
 
     if a <= 0 or R0 <= 0 or r_fm <= 0 or Rc <= 0 or points < 3:
         raise ValueError("Require positive a, R0, Rc, r_fm and points >= 3")
+    pots = {"neutron": WoodsSaxonPotential(V0, R0, a, beta2=beta2, particle="neutron"),
+            "proton": WoodsSaxonPotential(V0, R0, a, beta2=beta2, particle="proton", Z=Z, Rc=Rc)}
+    sphere = {k: WoodsSaxonPotential(V0, R0, a, particle=k, Z=Z, Rc=Rc) for k in pots}
+    shape = pots["neutron"]
+    R_z, R_perp = shape.R_z, shape.R_perp
+
     axis = np.linspace(-r_fm, r_fm, points)
-    X, Y = np.meshgrid(axis, axis, indexing="xy")
-    radius = np.hypot(X, Y)
-    vn = -V0 * expit(-(radius - R0) / a)
+    X, Zc = np.meshgrid(axis, axis, indexing="xy")      # columns: x, rows: z
     with np.errstate(over="ignore", divide="ignore"):
-        vp = vn + Coulomb_potential(radius, Z, Rc)
-    low = min(float(vn.min()), float(vp.min()), 0.0)
-    high = max(float(vn.max()), float(vp.max()), 0.0)
+        vxz = {k: p.central(X, 0.0, Zc) for k, p in pots.items()}
+    low = min(min(float(v.min()) for v in vxz.values()), 0.0)
+    high = max(max(float(v.max()) for v in vxz.values()), 0.0)
     norm = Normalize(vmin=low, vmax=high)
 
-    # The radial profile is independent of the mesh sampling density.
-    rmax = max(r_fm * np.sqrt(2.0), 2.0 * Rc)
-    r = np.linspace(0.0, rmax, 1600)
-    vnr = -V0 * expit(-(r - R0) / a)
+    # Nuclear surface (half depth of the Woods-Saxon part) in the xz-plane;
+    # theta is the polar angle from the z axis.
+    th = np.linspace(0.0, 2*np.pi, 721)
+    Rs = shape.surface_radius(np.cos(th))
+    xs, zs = Rs*np.sin(th), Rs*np.cos(th)
+
+    # Profiles along the axes; the range does not depend on the mesh sampling.
+    rmax = max(r_fm*np.sqrt(2.0), 2.0*Rc)
+    s = np.linspace(0.0, rmax, 1600)
+    zero = np.zeros_like(s)
+
+    def profiles(p):
+        with np.errstate(over="ignore", divide="ignore"):
+            return p.central(zero, 0.0, s), p.central(s, 0.0, zero)   # along z, along x
+
     with np.errstate(over="ignore", divide="ignore"):
-        vc = Coulomb_potential(r, Z, Rc)
-    vpr = vnr + vc
+        vc = pots["proton"].coulomb(s, 0.0, 0.0)
+    col_z, col_x, col_s = "#0072B2", "#009E73", "#D55E00"      # Okabe-Ito
+    dark_z, dark_x = "#005A8C", "#00704F"                      # same hues, text contrast >= 4.5:1
+    deformed = beta2 != 0.0
+    shape_txt = (rf"$\beta_2$ = {beta2:+.2f} ({shape.shape_name})" if deformed
+                 else r"spherical ($\beta_2$ = 0)")
+    big, small = max(R_z, R_perp), min(R_z, R_perp)
+    ecc = np.sqrt(max(0.0, 1.0 - (small/big)**2))
+
     outputs = {}
-    for label, vxy, vr in (("neutron", vn, vnr), ("proton", vp, vpr)):
+    for label, pot in pots.items():
         proton = label == "proton"
-        fig = plt.figure(figsize=(15, 11) if proton else (14, 6),
-                         constrained_layout=True)
-        gs = fig.add_gridspec(2, 2) if proton else fig.add_gridspec(1, 2)
+        vmap = vxz[label]
+        fig = plt.figure(figsize=(20, 12) if proton else (20, 6.4), constrained_layout=True)
+        gs = fig.add_gridspec(2, 3) if proton else fig.add_gridspec(1, 3)
+
+        # 1. 3D well in the xz-plane, nuclear surface drawn on it and on the floor
         ax = fig.add_subplot(gs[0, 0], projection="3d")
-        surf = ax.plot_surface(X, Y, vxy, cmap=cmap_potential, norm=norm,
-                               linewidth=0, antialiased=True,
+        surf = ax.plot_surface(X, Zc, vmap, cmap=cmap_potential, norm=norm,
+                               linewidth=0, antialiased=True, alpha=0.9,
                                rcount=min(points, 101), ccount=min(points, 101))
-        ax.set(xlabel="x [fm]", ylabel="y [fm]", zlabel="V [MeV]")
-        ax.set_title("Full potential well")
+        with np.errstate(over="ignore", divide="ignore"):
+            v_on_surface = pot.central(xs, 0.0, zs)
+        ax.plot(xs, zs, v_on_surface, color=col_s, lw=2.2, zorder=10,
+                label=r"nuclear surface $R(\theta)$ (on the well and its floor)")
+        ax.plot(xs, zs, np.full_like(xs, low - 2), color=col_s, lw=1.2, ls="--", zorder=10)
+        ax.set(xlabel="x [fm]", ylabel="z [fm]", zlabel="V [MeV]")
+        ax.set_title("Potential well in the xz-plane (z = symmetry axis)")
         ax.set(xlim=(-r_fm, r_fm), ylim=(-r_fm, r_fm))
         ax.set_zlim(low - 2, high + 2)
         ax.set_box_aspect((1, 1, 0.8))
-        ax.view_init(elev=30, azim=-55)
-        fig.colorbar(surf, ax=ax, shrink=0.58, pad=0.10, label="V [MeV]")
+        ax.view_init(elev=28, azim=-60)
+        ax.legend(loc="upper left", fontsize=9)
 
-        axr = fig.add_subplot(gs[0, 1])
-        axr.plot(r, vr, color="tab:blue", linewidth=2, label="Total potential")
+        # 2. Top view: the shape of the well
+        am = fig.add_subplot(gs[0, 1])
+        lim = min(r_fm, 1.35*big + 2.0)
+        mesh = am.pcolormesh(axis, axis, vmap, cmap=cmap_potential, norm=norm,
+                             shading="auto", rasterized=True)
+        levels = sorted({-0.9*V0, -0.1*V0})
+        with np.errstate(over="ignore", divide="ignore"):
+            nuc = pot.nuclear(X, 0.0, Zc)
+        am.contour(axis, axis, nuc, levels=levels, colors="white", linewidths=0.7,
+                   linestyles=":", alpha=0.9)
+        am.plot([], [], color="white", lw=0.7, ls=":",
+                label="Woods–Saxon at 90 % and 10 % of the depth")
+        t = np.linspace(0.0, 2*np.pi, 361)
+        am.plot(R0*np.cos(t), R0*np.sin(t), color="white", lw=1.2, ls="--",
+                label=rf"sphere of equal volume, $R_0$ = {R0:g} fm")
+        am.plot(xs, zs, color=col_s, lw=2.2,
+                label=r"nuclear surface $R(\theta)$ (Woods–Saxon half depth)")
+        am.annotate("", xy=(0.0, R_z), xytext=(0.0, 0.0),
+                    arrowprops=dict(arrowstyle="->", color=col_z, lw=1.8))
+        am.annotate("", xy=(R_perp, 0.0), xytext=(0.0, 0.0),
+                    arrowprops=dict(arrowstyle="->", color=col_x, lw=1.8))
+        am.text(0.25, 0.5*R_z, rf"$R_z$ = {R_z:.2f} fm", color="white", fontsize=9,
+                ha="left", va="center")
+        am.text(0.5*R_perp, -0.35, rf"$R_\perp$ = {R_perp:.2f} fm", color="white",
+                fontsize=9, ha="center", va="top")
+        am.text(0.03, 0.97,
+                f"{shape_txt}\n" + rf"$R_z/R_\perp$ = {R_z/R_perp:.3f}" + "\n"
+                + f"eccentricity e = {ecc:.3f}",
+                transform=am.transAxes, ha="left", va="top", fontsize=9,
+                bbox=dict(boxstyle="round", fc="white", ec="0.6", alpha=0.9))
+        am.set(xlim=(-lim, lim), ylim=(-lim, lim), xlabel="x [fm]",
+               ylabel="z [fm] (symmetry axis)",
+               title="Shape of the well (top view, xz-plane)")
+        am.set_aspect("equal")
+        am.legend(loc="lower right", fontsize=9, facecolor="0.2", edgecolor="0.2",
+                  labelcolor="white", framealpha=0.85)
+        fig.colorbar(mesh, ax=am, shrink=0.85, label="V [MeV]")
+
+        # 3. Profiles along z (symmetry axis) and x
+        axr = fig.add_subplot(gs[0, 2])
+        vz, vx = profiles(pot)
+        if deformed:
+            vs, _ = profiles(sphere[label])
+            axr.plot(s, vs, color="0.55", lw=1.2, ls=":", label=r"spherical well ($\beta_2$ = 0)")
+        axr.plot(s, vz, color=col_z, lw=2, label="along z (symmetry axis)")
+        axr.plot(s, vx, color=col_x, lw=2, ls="--", label=r"along x ($\perp$)")
         if proton:
-            axr.plot(r, vc, color="tab:orange", ls="--", linewidth=1.7,
-                     label="Coulomb contribution")
+            axr.plot(s, vc, color="tab:orange", ls="-.", lw=1.5, label="Coulomb contribution")
         axr.axhline(0, color="black", lw=0.8)
-        axr.axvline(R0, color="gray", lw=1, ls=":", label=r"$R_0$")
-        axr.set(xlim=(0, rmax), xlabel="r [fm]", ylabel="V(r) [MeV]",
-                title="Full radial potential")
+        marks = ([(R_perp, r"$R_\perp$", dark_x), (R_z, r"$R_z$", dark_z)] if deformed
+                 else [(R0, r"$R_0$", "black")])
+        _top_marks(axr, marks)
+        axr.set(xlim=(0, rmax), xlabel="distance from the centre [fm]", ylabel="V [MeV]",
+                title="Profiles along the symmetry axis z and along x")
         axr.grid(alpha=0.25)
         axr.legend(loc="lower right", fontsize=9)
 
         if proton:
+            # 4. Coulomb barrier and tail in the xz-plane (negative V clipped)
             axt = fig.add_subplot(gs[1, 0], projection="3d")
-            # Auxiliary surface only: clip negative energies so the small
-            # positive barrier and tail are visible on a meaningful z scale.
-            pos = np.maximum(vxy, 0.0)
+            pos = np.maximum(vmap, 0.0)
             vmax = max(float(pos.max()), 0.1)
-            ts = axt.plot_surface(X, Y, pos, cmap=cmap_potential, vmin=0,
-                                   vmax=vmax, linewidth=0, antialiased=True,
-                                   rcount=min(points, 101), ccount=min(points, 101))
-            axt.set(xlabel="x [fm]", ylabel="y [fm]", zlabel="Positive V [MeV]")
+            ts = axt.plot_surface(X, Zc, pos, cmap=cmap_potential, vmin=0, vmax=vmax,
+                                  linewidth=0, antialiased=True,
+                                  rcount=min(points, 101), ccount=min(points, 101))
+            axt.set(xlabel="x [fm]", ylabel="z [fm]", zlabel="Positive V [MeV]")
             axt.set_title("Coulomb barrier and tail (negative V clipped)")
             axt.set(xlim=(-r_fm, r_fm), ylim=(-r_fm, r_fm))
-            axt.set_zlim(0, vmax * 1.12)
+            axt.set_zlim(0, vmax*1.12)
             axt.set_box_aspect((1, 1, 0.65))
-            axt.view_init(elev=35, azim=-55)
-            fig.colorbar(ts, ax=axt, shrink=0.58, pad=0.10,
-                         label="Positive V [MeV]")
+            axt.view_init(elev=35, azim=-60)
+            fig.colorbar(ts, ax=axt, shrink=0.58, pad=0.10, label="Positive V [MeV]")
 
-            axz = fig.add_subplot(gs[1, 1])
-            # Begin the zoom at the barrier maximum (not at R0, where
-            # the Woods-Saxon attraction is still strongly negative).
-            exterior = np.flatnonzero(r >= R0)
-            barrier_idx = exterior[np.argmax(vpr[exterior])]
-            barrier_r = float(r[barrier_idx])
-            start = max(R0, barrier_r - 1.5)
-            mask = r >= start
-            axz.plot(r[mask], vpr[mask], lw=2.2, color="tab:blue",
-                     label="Total potential")
-            axz.plot(r[mask], vc[mask], ls="--", lw=1.6,
-                     color="tab:orange", label=r"Coulomb $\propto 1/r$")
+            # 5. Exterior: barrier and 1/r tail along both axes (magnified)
+            axz = fig.add_subplot(gs[1, 1:])
+            peaks = []
+            for prof, Rsurf in ((vz, R_z), (vx, R_perp)):
+                ext = np.flatnonzero(s >= Rsurf)
+                peaks.append(float(s[ext[np.argmax(prof[ext])]]))
+            start = max(small, min(peaks) - 1.5)
+            mask = s >= start
+            near = [(prof, s >= pk - 1.5) for prof, pk in zip((vz, vx), peaks)]
+            axz.plot(s[mask], vz[mask], lw=2.2, color=col_z, label="total, along z")
+            axz.plot(s[mask], vx[mask], lw=2.2, color=col_x, ls="--", label="total, along x")
+            axz.plot(s[mask], vc[mask], ls="-.", lw=1.6, color="tab:orange",
+                     label=r"Coulomb $\propto 1/r$")
             axz.axhline(0, color="black", lw=0.8)
-            axz.axvline(barrier_r, color="gray", ls=":", lw=1,
-                        label=f"Barrier peak ({barrier_r:.1f} fm)")
-            axz.set(xlim=(start, rmax), xlabel="r [fm]", ylabel="V(r) [MeV]",
+            if deformed:
+                peak_marks = [(peaks[1], f"x peak\n{peaks[1]:.1f} fm", dark_x),
+                              (peaks[0], f"z peak\n{peaks[0]:.1f} fm", dark_z)]
+            else:
+                peak_marks = [(peaks[0], f"barrier peak\n{peaks[0]:.1f} fm", "black")]
+            axz.set(xlim=(start, rmax), xlabel="distance from the centre [fm]", ylabel="V [MeV]",
                     title="Exterior barrier and Coulomb tail (magnified)")
-            vals = vpr[mask]
+            _top_marks(axz, peak_marks)
+            vals = np.concatenate([prof[m] for prof, m in near])
             span = max(0.8, float(vals.max() - vals.min()))
-            axz.set_ylim(min(0.0, float(vals.min())) - 0.13 * span,
-                         max(float(vals.max()), float(vc[mask].max())) + 0.13 * span)
+            axz.set_ylim(min(0.0, float(vals.min())) - 0.13*span,
+                         max(float(vals.max()), float(vc[mask].max())) + 0.13*span)
             axz.grid(alpha=0.25)
-            axz.legend(loc="upper right", fontsize=9)
+            axz.legend(loc="lower center", fontsize=9)
 
-        fig.suptitle(f"{label.capitalize()} potential: " +
-                     ("Woods–Saxon + Coulomb" if proton else "Woods–Saxon"),
-                     fontsize=16)
+        fig.suptitle(f"{label.capitalize()} potential: "
+                     + ("Woods–Saxon + Coulomb" if proton else "Woods–Saxon")
+                     + f", {shape_txt}", fontsize=16)
         if save_dir is not None:
             destination = Path(save_dir)
             destination.mkdir(parents=True, exist_ok=True)
@@ -304,6 +406,93 @@ def Plot_potentials(V0, R0, a, Z, Rc, r_fm, points=161, save_dir=None,
         plt.close(fig)
     return outputs
 
+
+
+# ---------------------------------------------------------------------------
+# Grid point distribution
+# ---------------------------------------------------------------------------
+
+def Plot_grid(mesh, R0=None, save_path=None, show=False, potential=None):
+    """Point distribution of a Grid3D and the nuclear surface it has to resolve.
+
+    Left: all grid lines of the xz-plane (y = 0). This plane contains the
+    symmetry axis z of an axially deformed potential, so the surface R(theta)
+    of `potential` (any object with surface_radius(cos_theta), such as
+    Potential3D.WoodsSaxonPotential) is drawn as it is; without a potential, a
+    circle of radius R0. Right: points per fm along x and z (one curve when all
+    axes are the same), the target density dn/dx of the chosen distribution
+    and the discrete 1/dx_i of the actual points, compared with the linear
+    grid of the same size. The surface radii are marked on top: R_perp is
+    where the surface crosses the x (and y) axis, R_z where it crosses z.
+    """
+    ax_x, ax_z = mesh.axes[0], mesh.axes[2]
+    x, z = ax_x.x, ax_z.x
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 5.8), constrained_layout=True)
+
+    surface = getattr(potential, "surface_radius", None)
+    beta2 = float(getattr(potential, "beta2", 0.0) or 0.0)
+    deformed = surface is not None and beta2 != 0.0
+    if R0 is None:
+        R0 = getattr(potential, "R0", None)
+    col_s, dark_z, dark_x = "#D55E00", "#005A8C", "#00704F"   # as in Plot_potentials
+
+    # Left: grid lines of the xz-plane and the nuclear surface
+    a1.vlines(x, z[0], z[-1], color="0.55", lw=0.6)
+    a1.hlines(z, x[0], x[-1], color="0.55", lw=0.6)
+    X, Zg = np.meshgrid(x, z, indexing="ij")
+    a1.scatter(X.ravel(), Zg.ravel(), s=4, color="#0072B2", zorder=3, rasterized=True)
+    t = np.linspace(0, 2*np.pi, 721)                   # polar angle from the z axis
+    if deformed:
+        Rs = surface(np.cos(t))
+        R_z, R_perp = float(surface(1.0)), float(surface(0.0))
+        a1.plot(Rs*np.sin(t), Rs*np.cos(t), color=col_s, lw=1.8, zorder=4,
+                label=rf"nuclear surface $R(\theta)$, $\beta_2$ = {beta2:+.2f}")
+        if R0 is not None:
+            a1.plot(R0*np.sin(t), R0*np.cos(t), color=col_s, lw=1, ls=":", zorder=4,
+                    label=rf"sphere of equal volume, $R_0$ = {R0:g} fm")
+    elif R0 is not None:
+        a1.plot(R0*np.sin(t), R0*np.cos(t), color=col_s, lw=1.6, zorder=4,
+                label=rf"$R_0$ = {R0:g} fm")
+    if deformed or R0 is not None:
+        a1.legend(loc="upper right", fontsize=9, framealpha=0.9)
+    a1.set(xlabel="x [fm]", ylabel="z [fm] (symmetry axis)",
+           title="Grid points in the xz-plane (y = 0)")
+    a1.set_aspect("equal")
+
+    # Right: point density along x and z
+    same = ax_z is ax_x
+    for axis, name, ls, mk in ((ax_x, "x", "-", "o"), (ax_z, "z", "--", "s"))[:1 if same else 2]:
+        q = axis.x
+        qs = np.linspace(q[0], q[-1], 1200)
+        a2.plot(qs, axis.points_per_fm(qs), color="#0072B2", lw=2, ls=ls,
+                label=(r"target $\mathrm{d}n/\mathrm{d}x$" + ("" if same else f", along {name}")))
+        a2.plot(0.5*(q[1:] + q[:-1]), 1/np.diff(q), mk, color="#D55E00", ms=4,
+                label=r"actual $1/\Delta x_i$" + ("" if same else f", along {name}"))
+    a2.axhline((ax_x.N - 1)/(x[-1] - x[0]), color="0.4", ls="--", lw=1,
+               label="linear grid, same N")
+    if same and ax_x.N <= 80:
+        for xv in x:
+            a2.axvline(xv, color="0.85", lw=0.5, zorder=0)
+    if deformed:
+        _top_marks(a2, [(s*R_perp, r"$R_\perp$", dark_x) for s in (-1, 1)]
+                   + [(s*R_z, r"$R_z$", dark_z) for s in (-1, 1)])
+    elif R0 is not None:
+        _top_marks(a2, [(s*R0, r"$R_0$", col_s) for s in (-1, 1)])
+    a2.set(xlabel=("position on each axis (x, y, z alike)" if same else "position on x or z") + " [fm]",
+           ylabel="grid points per fm",
+           title="Point density along " + ("each axis" if same else "x and z"), ylim=(0, None))
+    a2.grid(alpha=0.25)
+    a2.legend(fontsize=9, loc="lower center")
+    title = f"Grid: {mesh.describe()}"
+    if potential is not None and hasattr(potential, "describe"):
+        title += f"\nPotential: {potential.describe()}"
+    fig.suptitle(title, fontsize=12)
+
+    if save_path is not None:
+        fig.savefig(save_path, bbox_inches="tight")
+    if show:
+        plt.show()
+    return fig
 
 
 # ---------------------------------------------------------------------------

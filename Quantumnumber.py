@@ -1,60 +1,49 @@
 import numpy as np
-from Hamilton3D import Angular_momentum, Space
 from scipy.linalg import eigh
 from scipy.ndimage import map_coordinates
 from scipy.signal import savgol_filter, find_peaks
-import time
+
+from Grid3D import apply_axis
 
 
 # ---------------------------------------------------------------------------
 # Angular-momentum operators used for the quantum-number ANALYSIS
 # ---------------------------------------------------------------------------
 #
-# The second-order central-difference L from Hamilton3D underestimates
-# <L^2> strongly on coarse grids (on a 25^3 grid over +-15 fm: p -> 1.75
-# instead of 2, d -> 4.8 instead of 6, f -> 8.5 instead of 12). Because J^2
-# was built from the same L, f states were rounded down and labelled
-# "d5/2". The quantum numbers are therefore evaluated with a spectral (FFT)
-# derivative, which is exact for band-limited functions and gives
-# l(l+1) = 0, 2, 6, 12 to better than 1% on the same grid. The wavefunctions
-# vanish at the box edge, so the periodic FFT derivative is appropriate.
-# With method="fft" (Hamilton3D.SpectralHamiltonian) the Hamiltonian uses the
-# same spectral derivative; with method="fd" it keeps the finite differences.
+# L is built from the same spectral derivatives as the Hamiltonian
+# (Hamilton3D.SpectralHamiltonian): FFT derivatives on a linear grid and the
+# mapped Fourier derivatives (Grid3D.Axis.A) on a non-uniform grid. They are
+# exact for band-limited functions and give l(l+1) = 0, 2, 6, 12 to better than
+# 1% already on a 25^3 grid over +-15 fm (second-order finite differences gave
+# 1.75 / 4.8 / 8.5 instead of 2 / 6 / 12 there, so f states were labelled d).
+#
+# All expectation values are evaluated for phi = sqrt(w) psi, where w are the
+# quadrature weights of the mesh: then the plain sum over grid points is the
+# integral and every L_i is an exactly Hermitian matrix, also on mapped grids.
 
-def _L_operator(r_fm, grid, method="spectral"):
+def _L_operator(mesh):
     """Return a function L(f, comps) that applies the dimensionless orbital
     angular-momentum components L_i/hbar (i in comps, 0=x, 1=y, 2=z) to a
-    scalar 3D array f of shape (grid, grid, grid).
+    scalar field f of shape mesh.shape in the phi = sqrt(w) psi representation."""
+    X, Y, Z = mesh.coords()
 
-    method = "spectral" : FFT derivative (recommended for labelling)
-    method = "fd"       : the central-difference operators of Hamilton3D
-    """
-    X, Y, Z, _, _ = Space(r_fm, grid)
-    shape = X.shape
+    if mesh.uniform:
+        wavenumbers = []
+        for axis, ax in enumerate(mesh.axes):
+            k = 2*np.pi*np.fft.fftfreq(ax.N, d=ax.h)
+            if ax.N % 2 == 0:
+                k[ax.N//2] = 0.0       # drop the unpaired Nyquist mode
+            s = [1, 1, 1]
+            s[axis] = ax.N
+            wavenumbers.append(k.reshape(s))
 
-    if method == "fd":
-        Lmats = Angular_momentum(X, Y, Z)
+        def d(f, axis):
+            return np.fft.ifft(1j*wavenumbers[axis]*np.fft.fft(f, axis=axis), axis=axis)
+    else:
+        A = [ax.A for ax in mesh.axes]
 
-        def L(f, comps=(0, 1, 2)):
-            flat = f.ravel()
-            return tuple((Lmats[c] @ flat).reshape(shape) for c in comps)
-        return L
-
-    if method != "spectral":
-        raise ValueError("method must be 'spectral' or 'fd'")
-
-    steps = (X[1, 0, 0] - X[0, 0, 0], Y[0, 1, 0] - Y[0, 0, 0], Z[0, 0, 1] - Z[0, 0, 0])
-    wavenumbers = []
-    for axis, (N, h) in enumerate(zip(shape, steps)):
-        k = 2*np.pi*np.fft.fftfreq(N, d=h)
-        if N % 2 == 0:
-            k[N//2] = 0.0          # drop the unpaired Nyquist mode
-        s = [1, 1, 1]
-        s[axis] = N
-        wavenumbers.append(k.reshape(s))
-
-    def d(f, axis):
-        return np.fft.ifft(1j*wavenumbers[axis]*np.fft.fft(f, axis=axis), axis=axis)
+        def d(f, axis):
+            return apply_axis(A[axis], f, axis)
 
     def L(f, comps=(0, 1, 2)):
         need = set()
@@ -74,13 +63,13 @@ def _L_operator(r_fm, grid, method="spectral"):
 
 
 def _as_spinor(psi):
-    """Return psi with a leading component axis: (n_comp, N, N, N)."""
+    """Return psi with a leading component axis: (n_comp, Nx, Ny, Nz)."""
     return psi[np.newaxis, ...] if psi.ndim == 3 else psi
 
 
 def _apply_J(psi, L, comp):
-    """Apply J_comp/hbar = L_comp + S_comp to a spinor (2, N, N, N), or
-    L_comp to a scalar wavefunction (1, N, N, N)."""
+    """Apply J_comp/hbar = L_comp + S_comp to a spinor (2, Nx, Ny, Nz), or
+    L_comp to a scalar wavefunction (1, Nx, Ny, Nz)."""
     Lpsi = np.array([L(c, (comp,))[0] for c in psi])
     if psi.shape[0] == 1:
         return Lpsi
@@ -98,12 +87,13 @@ def _apply_J(psi, L, comp):
 # Quantum numbers
 # ---------------------------------------------------------------------------
 
-def Orbital_angular_momentum(wavefunctions, r_fm, grid, method="spectral"):
-    L = _L_operator(r_fm, grid, method)
+def Orbital_angular_momentum(wavefunctions, mesh):
+    L = _L_operator(mesh)
+    sw = mesh.sqrt_weights()
 
     results = []
     for i, psi in enumerate(wavefunctions):
-        spinor = _as_spinor(psi)
+        spinor = _as_spinor(psi)*sw
         norm = np.sum(np.abs(spinor)**2)
 
         # <L^2> = sum_i ||L_i psi||^2   (L_i Hermitian)
@@ -123,8 +113,9 @@ def Orbital_angular_momentum(wavefunctions, r_fm, grid, method="spectral"):
     return results
 
 
-def Total_angular_momentum(wavefunctions, r_fm, grid, method="spectral"):
-    L = _L_operator(r_fm, grid, method)
+def Total_angular_momentum(wavefunctions, mesh):
+    L = _L_operator(mesh)
+    sw = mesh.sqrt_weights()
 
     results = []
     for i, psi in enumerate(wavefunctions):
@@ -132,6 +123,7 @@ def Total_angular_momentum(wavefunctions, r_fm, grid, method="spectral"):
         if psi.ndim != 4 or psi.shape[0] != 2:
             raise ValueError("Total angular momentum requires two-component spinor wavefunctions.")
 
+        psi = psi*sw
         norm = np.vdot(psi, psi).real
 
         # J^2 psi = sum_i J_i (J_i psi)
@@ -152,14 +144,13 @@ def Total_angular_momentum(wavefunctions, r_fm, grid, method="spectral"):
     return results
 
 
-def Total_angular_momentum_z(wavefunctions, energies, r_fm, grid, tol=1e-4,
-                             method="spectral"):
+def Total_angular_momentum_z(wavefunctions, energies, mesh, tol=1e-4):
     """z-projection of the total angular momentum, m_j = <J_z>/hbar.
 
-    eigsh returns an arbitrary orthonormal basis inside each degenerate
-    level, so <J_z> of the raw eigenvectors is generally not a good quantum
-    number. Within every group of degenerate states (|E_i - E_j| < tol MeV)
-    J_z is therefore diagonalised, and the eigenvectors are rotated into
+    The eigensolver returns an arbitrary orthonormal basis inside each
+    degenerate level, so <J_z> of the raw eigenvectors is generally not a good
+    quantum number. Within every group of degenerate states (|E_i - E_j| < tol
+    MeV) J_z is therefore diagonalised, and the eigenvectors are rotated into
     J_z eigenstates. The rotated states are still exact eigenstates of H.
 
     For scalar (no spin) wavefunctions this returns m_l = <L_z>/hbar instead.
@@ -176,7 +167,8 @@ def Total_angular_momentum_z(wavefunctions, energies, r_fm, grid, tol=1e-4,
         Jz_std (sqrt(<J_z^2> - <J_z>^2)), group (degenerate-level index)
     rotated : array of the J_z-diagonal wavefunctions, same shape as input
     """
-    L = _L_operator(r_fm, grid, method)
+    L = _L_operator(mesh)
+    sw = mesh.sqrt_weights()
     wavefunctions = np.asarray(wavefunctions)
     spin = wavefunctions.ndim == 5
     energies = np.asarray(energies)
@@ -196,7 +188,8 @@ def Total_angular_momentum_z(wavefunctions, energies, r_fm, grid, tol=1e-4,
     results = [None]*len(wavefunctions)
 
     for g, members in enumerate(groups):
-        block = np.array([_as_spinor(wavefunctions[i]) for i in members])
+        block_psi = np.array([_as_spinor(wavefunctions[i]) for i in members])
+        block = block_psi*sw
         Jblock = np.array([_apply_J(b, L, 2) for b in block])
 
         n = len(members)
@@ -212,6 +205,7 @@ def Total_angular_momentum_z(wavefunctions, energies, r_fm, grid, tol=1e-4,
 
         new = U.T @ B                # rotated states, one per row
         Jnew = U.T @ JB              # J_z applied to the rotated states
+        new_psi = U.T @ block_psi.reshape(n, -1)
 
         for a, idx in enumerate(members):
             v, Jv = new[a], Jnew[a]
@@ -224,7 +218,7 @@ def Total_angular_momentum_z(wavefunctions, energies, r_fm, grid, tol=1e-4,
                 mj_round = float(np.rint(mj[a]))     # nearest integer
             results[idx] = {"state": idx + 1, "mj": mj[a], "mj_round": mj_round,
                             "Jz_std": std, "group": g}
-            rotated[idx] = v.reshape(wavefunctions[idx].shape)
+            rotated[idx] = new_psi[a].reshape(wavefunctions[idx].shape)
 
     return results, rotated
 
@@ -234,7 +228,7 @@ def Radial_quantum_number(psi,coords,n_radial=240,n_angles=600,r_max=None,thresh
     Estimate radial quantum number from a Cartesian
     scalar wavefunction or two-component spinor.
 
-    coords: (x, y, z) coordinate arrays in fm
+    coords: (x, y, z) coordinate arrays in fm (linear or non-uniform)
     """
 
     x, y, z = coords
@@ -264,9 +258,11 @@ def Radial_quantum_number(psi,coords,n_radial=240,n_angles=600,r_max=None,thresh
     py = r[:, None] * ny[None, :]
     pz = r[:, None] * nz[None, :]
 
-    ix = (px - x[0]) / (x[1] - x[0])
-    iy = (py - y[0]) / (y[1] - y[0])
-    iz = (pz - z[0]) / (z[1] - z[0])
+    # Fractional grid indices (piecewise linear between grid points, so the
+    # trilinear interpolation below also works on non-uniform grids)
+    ix = np.interp(px, x, np.arange(len(x)))
+    iy = np.interp(py, y, np.arange(len(y)))
+    iz = np.interp(pz, z, np.arange(len(z)))
 
     positions = np.array([ix, iy, iz])
 
